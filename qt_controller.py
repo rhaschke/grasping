@@ -7,7 +7,7 @@ import numpy
 import rclpy
 from argparse import ArgumentParser
 from controller import Controller, tf
-from markers import iPoseMarker, addMarker, processFeedback
+from markers import iMarker, iPositionMarker, iPoseMarker, iPlaneMarker, iConeMarker, addMarker, processFeedback, sphere, box, plane, vector
 from interactive_markers.interactive_marker_server import InteractiveMarkerServer
 
 from python_qt_binding.QtCore import Qt, QTimer
@@ -27,9 +27,10 @@ class Slider(QSlider):
 
 class Gui(QWidget):
 
-    def __init__(self, controller):
+    def __init__(self, controller, modes):
         super(Gui, self).__init__()
         self.controller = controller
+        self.modes = modes
         self.errors = QLabel()
         self.errors.setFont(QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont))
         self.sliders = []
@@ -56,12 +57,42 @@ class Gui(QWidget):
         ims = InteractiveMarkerServer(c.node, "controller")
         rate = c.node.create_rate(50)
 
-        addMarker(ims, iPoseMarker(c.T), processFeedback(c.setTarget))
+        modes = self.modes
+        # always show a sphere marker
+        markers = [sphere()]
+
+        if "pose" in modes:  # pose marker
+            addMarker(ims, iPoseMarker(c.T, markers=markers, name="main"),
+                      processFeedback(c.setTarget))
+        elif "plane" in modes:  # plane marker
+            markers.append(plane())
+            addMarker(ims, iPlaneMarker(c.T[0:3, 3], markers=markers, name="main"),
+                      processFeedback(c.setTarget))
+        elif "box" in modes:  # constrain position to box
+            tol = 0.5 * numpy.array([0.2, 0.1, 0.05])  # tolerance box
+            markers.append(box(size=vector(*(2.0 * tol))))
+            addMarker(ims, iPositionMarker(c.T[0:3, 3], markers=markers, name="main"),
+                      processFeedback(c.setTarget))
+        else:  # simple sphere marker as fallback
+            addMarker(ims, iMarker(c.T, markers=markers, name="main"),
+                      processFeedback(c.setTarget))
+
+        if "cone" in modes:  # constrain orientation to cone
+            eef_axis = numpy.array([0, 1, 0])  # y-axis to align with cone axis
+            T = c.T
+            T[0:3, 3] = numpy.array([-0.25, 0, 0])  # place cone next to the robot
+            # add cone marker aligned with current eef's y-axis
+            cm = iConeMarker(ims, T.dot(tf.rotation_matrix(numpy.pi/2, [-1, 0, 0])),
+                             pose_cb=c.setTarget, angle_cb=c.setTarget)
         ims.applyChanges()
 
         ns_old = numpy.zeros((c.N, 0))
         while rclpy.ok():
-            tasks = [c.pose_task(c.targets["pose"], c.T)]
+            # Setup task stack using current marker target
+            T = c.targets["main"]
+
+            # position + orientation control
+            tasks = [c.pose_task(T, c.T)]
 
             self.showErrors(tasks)
             q_delta = c.solve(tasks)
@@ -87,6 +118,19 @@ class Gui(QWidget):
 
 
 parser = ArgumentParser()
+parser.add_argument(
+    "modes",
+    type=str,
+    nargs="+",
+    default="pose",
+    help="control mode",
+    choices=[
+        "pose",
+        "plane",
+        "box",
+        "cone",
+    ],
+)
 args = parser.parse_args()
 
 rclpy.init()
@@ -94,7 +138,7 @@ node = rclpy.node.Node("ik")
 
 app = QApplication(sys.argv)
 app.setApplicationDisplayName("Constrained-based Control Demo")
-gui = Gui(Controller(node))
+gui = Gui(Controller(node), args.modes)
 gui.show()
 
 executor = rclpy.executors.SingleThreadedExecutor()
