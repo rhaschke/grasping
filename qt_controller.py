@@ -58,8 +58,9 @@ class Gui(QWidget):
         rate = c.node.create_rate(50)
 
         modes = self.modes
-        # always show a sphere marker
-        markers = [sphere()]
+
+        # always show a sphere marker (larger one if distance mode is on)
+        markers = [sphere(radius=0.1 if "dist" in modes else 0.01)]
 
         if "pose" in modes:  # pose marker
             addMarker(ims, iPoseMarker(c.T, markers=markers, name="main"),
@@ -90,9 +91,48 @@ class Gui(QWidget):
         while rclpy.ok():
             # Setup task stack using current marker target
             T = c.targets["main"]
+            # By default, align gripper to world's z-axis
+            normal = numpy.array([0, 0, 1])
 
-            # position + orientation control
-            tasks = [c.pose_task(T, c.T)]
+            # First handle mutually exclusive modes
+            if "pose" in modes:  # position + orientation control
+                tasks = [c.pose_task(T, c.T)]
+
+            elif "plane" in modes:
+                # move on a plane spanned by xy axes of marker
+                normal = T[0:3, 2]  # align gripper to plane's z-axis
+                tasks = [c.plane_task(normal, normal.dot(T[0:3, 3]), scale=0.1)]
+
+            elif "box" in modes:  # constrain position
+                J, e = c.position_task(T, c.T)
+                lb_violated, ub_violated = (e < -tol), (e > tol)
+                violated = lb_violated | ub_violated
+                # clip errors to box boundaries
+                clipped = numpy.array(e, copy=True)
+                clipped[lb_violated] -= -tol[lb_violated]
+                clipped[ub_violated] -= tol[ub_violated]
+                # if error violates box constraint, move into box via equality task and clipped error
+                tasks = [(J[violated], clipped[violated])]
+
+            else:
+                tasks = []
+
+            # Next, add optional tasks in the order of specification on the cmdline
+            for m in modes:
+                if m == "dist":  # maintain distance 0.1 to center
+                    tasks.append(c.distance_task(T, c.T, dist=0.1, scale=0.1))
+
+                elif m == "rotate":  # rotate with constant speed about normal axis
+                    tasks.append((normal.T.dot(c.J[3:]), 0.01))
+                elif m == "rotateCenter":
+                    # rotate about center with linear velocity: w x r
+                    r = T[0:3, 3] - c.T[0:3, 3]
+                    tasks.append((c.J[:3], numpy.cross(0.1 * normal, r)))
+
+                elif m == "parallel":  # using parallel_axes_task
+                    tasks.append(c.parallel_axes_task(numpy.array([0, 1, 0]), normal))
+                elif m == "cone":  # using cone_task
+                    tasks.append(c.cone_task(numpy.array([0, 1, 0]), normal, threshold=1.0))
 
             self.showErrors(tasks)
             q_delta = c.solve(tasks)
@@ -128,6 +168,10 @@ parser.add_argument(
         "pose",
         "plane",
         "box",
+        "dist",
+        "rotate",
+        "rotateCenter",
+        "parallel",
         "cone",
     ],
 )
