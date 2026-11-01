@@ -105,14 +105,9 @@ class Gui(QWidget):
 
             elif "box" in modes:  # constrain position
                 J, e = c.position_task(T, c.T)
-                lb_violated, ub_violated = (e < -tol), (e > tol)
-                violated = lb_violated | ub_violated
-                # clip errors to box boundaries
-                clipped = numpy.array(e, copy=True)
-                clipped[lb_violated] -= -tol[lb_violated]
-                clipped[ub_violated] -= tol[ub_violated]
-                # if error violates box constraint, move into box via equality task and clipped error
-                tasks = [(J[violated], clipped[violated])]
+                # Constrain motion to stay within tolerance box: -tol < -e + J dq < tol
+                lb, ub = (e - tol), (e + tol)
+                tasks = [(J, ub, lb)]
 
             else:
                 tasks = []
@@ -158,6 +153,7 @@ class Gui(QWidget):
 
 
 parser = ArgumentParser()
+parser.add_argument("--solver", type=str, default="soft", choices=["pinv", "soft", "hard"])
 parser.add_argument(
     "modes",
     type=str,
@@ -182,7 +178,7 @@ node = rclpy.node.Node("ik")
 
 app = QApplication(sys.argv)
 app.setApplicationDisplayName("Constrained-based Control Demo")
-gui = Gui(Controller(node), args.modes)
+gui = Gui(Controller(node, solver=args.solver), args.modes)
 gui.show()
 
 executor = rclpy.executors.SingleThreadedExecutor()

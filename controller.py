@@ -2,6 +2,7 @@
 
 import random
 import numpy
+import qpsolvers
 import rclpy
 from rclpy.node import Node
 from std_msgs.msg import Header
@@ -21,6 +22,7 @@ class Controller(object):
     def __init__(
         self,
         node,
+        solver="soft",
         pose=TransformStamped(
             header=Header(frame_id="panda_link8"),
             child_frame_id="target",
@@ -32,6 +34,7 @@ class Controller(object):
     ):
 
         self.node = node
+        self.solver = solver
         self.robot = RobotModel(node)
         self.robot._add(Joint(pose))  # add a fixed end-effector transform
         self.joint_pub = self.node.create_publisher(JointState, "/target_joint_states", 10)
@@ -86,7 +89,7 @@ class Controller(object):
         msg.markers.append(self.trace_marker)
         self.marker_pub.publish(msg)
 
-    def solve(self, tasks):
+    def solve_pinv(self, tasks):
         """Hierarchically solve tasks of the form J dq = e"""
         def invert_clip(s):
             return 1./s if s > self.threshold else 0.
@@ -107,7 +110,19 @@ class Controller(object):
         if isinstance(tasks, tuple):
             tasks = [tasks]
 
-        for J, e in tasks:
+        for task in tasks:
+            try:
+                J, e = task
+            except ValueError:
+                # formulate inequality task as equality task via clipping
+                J, ub, lb = task
+                e = (lb + ub) / 2.0
+                tol = (ub - lb) / 2.0
+                e = e - numpy.clip(e, -tol, tol)
+                J = J.copy()  # modify a copy only
+                disabled = numpy.absolute(e) < 1e-6
+                J[disabled] = 0.0
+
             U, S, Vt = numpy.linalg.svd(J.dot(N) * self.joint_weights[None, :])
             # compute V'.T = V.T * Mq.T
             Vt *= self.joint_weights[None, :]
@@ -126,6 +141,65 @@ class Controller(object):
             N = VN.dot(VN.T)
         self.nullspace = VN  # remember nullspace basis
         return qdot
+
+    def solve_qp(self, tasks, soft=True):
+        """Solve tasks (J, ub, lb) of the form lb ≤ J dq ≤ ub
+        using quadratic optimization: https://pypi.org/project/qpsolvers"""
+
+        # collect equality/inequality tasks in As,bs / Gs,hs
+        As, bs, Gs, hs = [], [], [], []
+        for task in tasks:
+            try:  # inequality tasks are pairs of (J, ub, lb=None)
+                J, ub, lb = task
+                Gs.append(J)
+                hs.append(ub)
+                if lb is not None:
+                    Gs.append(-J)
+                    hs.append(-lb)
+            except ValueError:  # equality tasks are pairs of (J, err)
+                J, err = task
+                As.append(J)
+                bs.append(err)
+        # Formulate equality tasks as a quadratic optimization problem min |J dq -e |^2 + lambda + |dq|^2
+        A = self.vstack(As)
+        b = self.hstack(bs)
+
+        if self.solver == "hard" or A is None:
+            # QP just minimizes |dq|: P=1, q=0
+            P, q = numpy.identity(self.N), numpy.zeros(self.N)
+        else:  # equalities as soft constraints only
+            P = A.T.dot(A) + self.damping**2 * numpy.identity(self.N)
+            q = A.T.dot(-2.0 * b)
+            A, b = None, None  # no hard equality constraints
+
+        self.nullspace = numpy.zeros((self.N, 0))  # set dummy nullspace for now
+        try:
+            result = qpsolvers.solve_qp(
+                P, q, G=self.vstack(Gs), h=self.hstack(hs), A=A, b=b, solver="osqp"
+            )
+            if result is None:
+                print("Failed to find a solution")
+        except ValueError as e:
+            print(e)
+            result = None
+        if result is None:
+            return numpy.zeros(self.N)
+        else:
+            return result
+
+    def solve(self, tasks):
+        if self.solver == "pinv":
+            return self.solve_pinv(tasks)
+        else:
+            return self.solve_qp(tasks, self.solver == "soft")
+
+    @staticmethod
+    def vstack(items):
+        return numpy.vstack(items) if items else None
+
+    @staticmethod
+    def hstack(items):
+        return numpy.hstack(items) if items else None
 
     @staticmethod
     def stack(tasks):
@@ -170,10 +244,10 @@ class Controller(object):
         axis = self.T[0:3, 0:3].dot(axis)  # transform axis from eef frame to base frame
         return (skew(reference).dot(skew(axis))).dot(self.J[3:]), scale * numpy.cross(reference, axis)
 
-    def cone_task(self, axis, reference, threshold, scale=1.0):
+    def cone_task(self, axis, reference, threshold):
         """Align axis in eef frame to lie in cone spanned by reference axis and opening angle acos(threshold)"""
         axis = self.T[0:3, 0:3].dot(axis)  # transform axis from eef frame to base frame
-        return reference.T.dot(skew(axis)).dot(self.J[3:]), scale * (reference.T.dot(axis) - threshold)
+        return reference.T.dot(skew(axis)).dot(self.J[3:]), (reference.T.dot(axis) - threshold), None
 
     def position_control(self, target):
         q_delta = self.solve(self.position_task(target, self.T))

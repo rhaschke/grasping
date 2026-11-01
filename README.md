@@ -15,3 +15,8 @@ supporting the following modes:
 - `box` mode: constrain position to box
 - `parallel`: eef's y-axes aligned with world's z
 - `cone`: as parallel, but with slack
+
+Prerequisites:
+```bash
+pip install qpsolvers[osqp]
+```
