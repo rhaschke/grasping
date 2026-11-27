@@ -153,7 +153,7 @@ class Gui(QWidget):
 
 
 parser = ArgumentParser()
-parser.add_argument("--solver", type=str, default="soft", choices=["pinv", "soft", "hard"])
+parser.add_argument("--solver", type=str, default="qp", choices=["pinv", "qp"])
 parser.add_argument(
     "modes",
     type=str,

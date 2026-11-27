@@ -22,7 +22,7 @@ class Controller(object):
     def __init__(
         self,
         node,
-        solver="soft",
+        solver="qp",
         pose=TransformStamped(
             header=Header(frame_id="panda_link8"),
             child_frame_id="target",
@@ -34,7 +34,7 @@ class Controller(object):
     ):
 
         self.node = node
-        self.solver = solver
+        self.solve = self.solve_pinv if solver == "pinv" else self.solve_qp
         self.robot = RobotModel(node)
         self.robot._add(Joint(pose))  # add a fixed end-effector transform
         self.joint_pub = self.node.create_publisher(JointState, "/target_joint_states", 10)
@@ -142,57 +142,68 @@ class Controller(object):
         self.nullspace = VN  # remember nullspace basis
         return qdot
 
-    def solve_qp(self, tasks, soft=True):
+    def solve_qp(self, tasks):
         """Solve tasks (J, ub, lb) of the form lb ≤ J dq ≤ ub
-        using quadratic optimization: https://pypi.org/project/qpsolvers"""
+        using quadratic optimization: https://pypi.org/project/qpsolvers
+        and considering task priorities.
+        Thus, incrementally build more complex QP problems by adding tasks one by one.
+        Both, equality and inequality constraints are handled as soft constraints via slack variables.
+        """
 
-        # collect equality/inequality tasks in As,bs / Gs,hs
-        As, bs, Gs, hs = [], [], [], []
-        for task in tasks:
+        maxM = numpy.amax([task[0].shape[0] for task in tasks]) # max task dimension
+        sumM = numpy.sum([task[0].shape[0] for task in tasks]) # sum of all task dimensions
+        usedM = 0  # number of used task rows in G, h
+        # allocate arrays once and fill/use them incrementally below
+        G, h = numpy.zeros((2*sumM, self.N + maxM)), numpy.zeros(2*sumM)
+        P = numpy.identity(self.N+maxM)
+        P[self.N:, self.N:] *= 1.0  # use different scaling for slack variables?
+        q = numpy.zeros(self.N + maxM)
+
+        # joint velocity bounds + slack bounds
+        upper = numpy.hstack([numpy.minimum(0.1, self.maxs - self.joint_msg.position), numpy.zeros(maxM)])
+        lower = numpy.hstack([numpy.maximum(-0.1, self.mins - self.joint_msg.position), numpy.full(maxM, -numpy.inf)])
+
+        # initialize solution
+        dq = numpy.zeros(self.N)
+
+        def add_constraint(A, bound):
+            G[usedM:usedM+M, :N] = A
+            G[usedM:usedM+M, N:N+M] = numpy.identity(M)  # allow (negative) slack variables
+            h[usedM:usedM+M] = bound
+            return usedM + M
+
+        for idx, task in enumerate(tasks):  # iterate over all tasks
             try:  # inequality tasks are pairs of (J, ub, lb=None)
                 J, ub, lb = task
-                Gs.append(J)
-                hs.append(ub)
-                if lb is not None:
-                    Gs.append(-J)
-                    hs.append(-lb)
             except ValueError:  # equality tasks are pairs of (J, err)
-                J, err = task
-                As.append(J)
-                bs.append(err)
-        # Formulate equality tasks as a quadratic optimization problem min |J dq -e |^2 + lambda + |dq|^2
-        A = self.vstack(As)
-        b = self.hstack(bs)
+                J, ub = task
+                lb = ub  # turn into inequality task: err ≤ J dq ≤ err
+            J = numpy.atleast_2d(J)
+            M, N = J.shape
 
-        if self.solver == "hard" or A is None:
-            # QP just minimizes |dq|: P=1, q=0
-            P, q = numpy.identity(self.N), numpy.zeros(self.N)
-        else:  # equalities as soft constraints only
-            P = A.T.dot(A) + self.damping**2 * numpy.identity(self.N)
-            q = A.T.dot(-2.0 * b)
-            A, b = None, None  # no hard equality constraints
+            # augment G, h with current task's constraints
+            oldM = usedM
+            usedM = add_constraint(J, ub)  # add new task's upper bound constraint
+            if lb is not None:  # add new task's lower bound constraint (if present)
+                usedM = add_constraint(-J, -lb)
 
-        self.nullspace = numpy.zeros((self.N, 0))  # set dummy nullspace for now
-        try:
-            result = qpsolvers.solve_qp(P, q, G=self.vstack(Gs), h=self.hstack(hs), A=A, b=b,
-                                        lb=numpy.maximum(-0.1, self.mins - self.joint_msg.position),
-                                        ub=numpy.minimum(0.1, self.maxs - self.joint_msg.position),
+            result = qpsolvers.solve_qp(P=P[:N+M, :N+M], q=q[:N+M],
+                                        G=G[:usedM, :N+M], h=h[:usedM], A=None, b=None,
+                                        lb=lower[:N+M], ub=upper[:N+M],
                                         solver='osqp')
             if result is None:
-                print("Failed to find a solution")
-        except ValueError as e:
-            print(e)
-            result = None
-        if result is None:
-            return numpy.zeros(self.N)
-        else:
-            return result
-
-    def solve(self, tasks):
-        if self.solver == "pinv":
-            return self.solve_pinv(tasks)
-        else:
-            return self.solve_qp(tasks, self.solver == "soft")
+                usedM = oldM  # ignore subtask and continue with subsequent tasks
+            else:  # adapt current task's constraints for next iteration
+                # split solution into joint velocities and slack variables
+                dq, slacks = result[:N], result[N:]
+                # next task's slack variables don't affect this one anymore
+                G[oldM:usedM,N:N+M] = 0
+                # adapt their upper/lower bounds with found slack variables w_i^*
+                h[oldM:oldM+M] += slacks
+                if oldM+M < usedM:
+                    h[oldM + M : usedM] -= slacks
+        self.nullspace = numpy.zeros((self.N, 0))
+        return dq
 
     @staticmethod
     def vstack(items):
