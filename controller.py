@@ -174,9 +174,10 @@ class Controller(object):
 
         self.nullspace = numpy.zeros((self.N, 0))  # set dummy nullspace for now
         try:
-            result = qpsolvers.solve_qp(
-                P, q, G=self.vstack(Gs), h=self.hstack(hs), A=A, b=b, solver="osqp"
-            )
+            result = qpsolvers.solve_qp(P, q, G=self.vstack(Gs), h=self.hstack(hs), A=A, b=b,
+                                        lb=numpy.maximum(-0.1, self.mins - self.joint_msg.position),
+                                        ub=numpy.minimum(0.1, self.maxs - self.joint_msg.position),
+                                        solver='osqp')
             if result is None:
                 print("Failed to find a solution")
         except ValueError as e:
